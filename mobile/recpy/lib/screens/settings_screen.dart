@@ -11,8 +11,10 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  final _formKey = GlobalKey<FormState>();
-  final _ipController = TextEditingController();
+  List<String> _savedIps = [];
+  String _selectedIp = '';
+  String? _revealedIpForButtons;
+  final _newIpController = TextEditingController();
   final _portController = TextEditingController();
   final _listenPortController = TextEditingController();
   final _downloadPathController = TextEditingController();
@@ -25,13 +27,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _loadSettings() async {
-    final ip = await StorageService.getReceiverIp();
+    final ips = await StorageService.getAllIps();
+    final selectedIp = await StorageService.getReceiverIp();
     final port = await StorageService.getReceiverPort();
     final listenPort = await StorageService.getListenPort();
     final downloadPath = await StorageService.getDownloadPath();
 
     setState(() {
-      _ipController.text = ip;
+      _savedIps = ips;
+      _selectedIp = selectedIp;
       _portController.text = port.toString();
       _listenPortController.text = listenPort.toString();
       _downloadPathController.text = downloadPath;
@@ -39,40 +43,149 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
   }
 
-  Future<void> _saveSettings() async {
-    if (!_formKey.currentState!.validate()) return;
-
-    final ip = _ipController.text.trim();
-    final port = int.tryParse(_portController.text) ?? 12345;
-    final listenPort = int.tryParse(_listenPortController.text) ?? 12345;
-    final downloadPath = _downloadPathController.text.trim();
-
-    await StorageService.setReceiverIp(ip);
-    await StorageService.setReceiverPort(port);
-    await StorageService.setListenPort(listenPort);
-    if (downloadPath.isNotEmpty) {
-      await StorageService.setDownloadPath(downloadPath);
+  Future<void> _addIp() async {
+    final ip = _newIpController.text.trim();
+    if (ip.isEmpty) return;
+    if (!_isValidIp(ip)) {
+      _showSnackbar('Enter a valid IP address', Colors.orangeAccent);
+      return;
     }
+    await StorageService.addIp(ip);
+    setState(() {
+      _savedIps = List.from(_savedIps)..add(ip);
+      _newIpController.clear();
+    });
+    _showSnackbar('IP added', Colors.greenAccent);
+  }
 
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: const Row(
-            children: [
-              Icon(Icons.check_circle, color: Colors.greenAccent),
-              SizedBox(width: 8),
-              Text(
-                'Settings saved successfully',
-                style: TextStyle(color: Colors.white),
-              ),
-            ],
-          ),
-          backgroundColor: const Color(0xFF1E293B),
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+  Future<void> _removeIp(String ip) async {
+    await StorageService.removeIp(ip);
+    final newSelected = await StorageService.getReceiverIp();
+    setState(() {
+      _savedIps = _savedIps.where((i) => i != ip).toList();
+      _selectedIp = newSelected;
+    });
+    _showSnackbar('IP removed', Colors.greenAccent);
+  }
+
+  Future<void> _selectIp(String ip) async {
+    await StorageService.selectIp(ip);
+    setState(() => _selectedIp = ip);
+    _showSnackbar('Selected IP: $ip', Colors.greenAccent);
+  }
+
+  void _showIpActions(String ip) {
+    setState(() => _revealedIpForButtons = ip);
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF1E293B),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            ListTile(
+              leading: const Icon(Icons.edit, color: Colors.indigoAccent),
+              title: const Text('Edit IP', style: TextStyle(color: Colors.white)),
+              onTap: () { Navigator.pop(ctx); _editIp(ip); },
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete_outline, color: Colors.redAccent),
+              title: const Text('Delete IP', style: TextStyle(color: Colors.redAccent)),
+              onTap: () { Navigator.pop(ctx); _removeIp(ip); },
+            ),
+          ]),
         ),
-      );
+      ),
+    ).whenComplete(() {
+      if (mounted) setState(() => _revealedIpForButtons = null);
+    });
+  }
+
+  Future<void> _editIp(String oldIp) async {
+    final controller = TextEditingController(text: oldIp);
+    final newIp = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E293B),
+        title: const Text('Edit IP', style: TextStyle(color: Colors.white)),
+        content: TextField(
+          controller: controller,
+          style: const TextStyle(color: Colors.white),
+          decoration: InputDecoration(
+            labelText: 'IP Address',
+            labelStyle: const TextStyle(color: Colors.grey),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.1)),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: const BorderSide(color: Colors.indigoAccent),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel', style: TextStyle(color: Colors.grey)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text('Save', style: TextStyle(color: Colors.indigoAccent)),
+          ),
+        ],
+      ),
+    );
+    if (newIp == null || newIp.isEmpty || newIp == oldIp) return;
+    if (!_isValidIp(newIp)) {
+      _showSnackbar('Enter a valid IP address', Colors.orangeAccent);
+      return;
     }
+    await StorageService.removeIp(oldIp);
+    await StorageService.addIp(newIp);
+    if (_selectedIp == oldIp) {
+      await StorageService.selectIp(newIp);
+      setState(() => _selectedIp = newIp);
+    }
+    setState(() {
+      _savedIps = _savedIps.map((i) => i == oldIp ? newIp : i).toList();
+    });
+    _showSnackbar('IP updated', Colors.greenAccent);
+  }
+
+  Future<void> _savePort() async {
+    final port = int.tryParse(_portController.text);
+    if (port != null) await StorageService.setReceiverPort(port);
+  }
+
+  Future<void> _saveListenPort() async {
+    final port = int.tryParse(_listenPortController.text);
+    if (port != null) await StorageService.setListenPort(port);
+  }
+
+  Future<void> _saveDownloadPath() async {
+    final path = _downloadPathController.text.trim();
+    if (path.isNotEmpty) await StorageService.setDownloadPath(path);
+  }
+
+  bool _isValidIp(String value) {
+    final regExp = RegExp(
+      r'^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$',
+    );
+    return regExp.hasMatch(value) || value == 'localhost';
+  }
+
+  void _showSnackbar(String msg, Color color) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(msg, style: const TextStyle(color: Colors.white)),
+      backgroundColor: color,
+      behavior: SnackBarBehavior.floating,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+    ));
   }
 
   Future<void> _pickDirectory() async {
@@ -151,7 +264,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   void dispose() {
-    _ipController.dispose();
+    _newIpController.dispose();
     _portController.dispose();
     _listenPortController.dispose();
     _downloadPathController.dispose();
@@ -168,26 +281,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(20.0),
-      child: Form(
-        key: _formKey,
-        child: Column(
+      child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'Configuration',
-              style: TextStyle(
-                fontSize: 28,
-                fontWeight: FontWeight.bold,
-                color: Colors.white,
-                letterSpacing: 0.5,
-              ),
-            ),
             const SizedBox(height: 10),
-            Text(
-              'Configure the network details to connect and transfer data with your PC CLI.',
-              style: TextStyle(color: Colors.grey[400], fontSize: 14),
-            ),
-            const SizedBox(height: 30),
 
             // Glassmorphic Card — Sender Settings
             Container(
@@ -210,44 +307,111 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   const SizedBox(height: 20),
 
-                  // Target IP Address field
-                  TextFormField(
-                    controller: _ipController,
-                    style: const TextStyle(color: Colors.white),
-                    decoration: InputDecoration(
-                      labelText: 'Receiver IP Address (PC)',
-                      labelStyle: const TextStyle(color: Colors.grey),
-                      prefixIcon: const Icon(Icons.computer, color: Colors.grey),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.1)),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: const BorderSide(color: Colors.indigoAccent),
-                      ),
-                      errorBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: const BorderSide(color: Colors.redAccent),
-                      ),
-                      focusedErrorBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: const BorderSide(color: Colors.redAccent),
-                      ),
+                  Text(
+                    'Saved IP Addresses',
+                    style: TextStyle(
+                      color: Colors.grey[400],
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
                     ),
-                    validator: (value) {
-                      if (value == null || value.trim().isEmpty) {
-                        return 'IP Address cannot be empty';
-                      }
-                      // Basic IP validation
-                      final regExp = RegExp(
-                        r'^((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$',
+                  ),
+                  const SizedBox(height: 10),
+                  if (_savedIps.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Text(
+                        'No IPs saved yet. Add one below.',
+                        style: TextStyle(color: Colors.grey[600], fontSize: 13),
+                      ),
+                    )
+                  else
+                    ...List.generate(_savedIps.length, (i) {
+                      final ip = _savedIps[i];
+                      final isSelected = ip == _selectedIp;
+                      final isRevealed = _revealedIpForButtons == ip;
+                      return Container(
+                        margin: const EdgeInsets.only(bottom: 6),
+                        decoration: BoxDecoration(
+                          color: isSelected
+                              ? Colors.indigoAccent.withValues(alpha: 0.15)
+                              : Colors.white.withValues(alpha: 0.03),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: isRevealed
+                                ? Colors.indigoAccent
+                                : isSelected
+                                    ? Colors.indigoAccent.withValues(alpha: 0.5)
+                                    : Colors.white.withValues(alpha: 0.06),
+                            width: isRevealed ? 1.5 : 1.0,
+                          ),
+                        ),
+                        child: ListTile(
+                          dense: true,
+                          leading: Icon(
+                            isSelected
+                                ? Icons.radio_button_checked
+                                : Icons.radio_button_off,
+                            color: isSelected ? Colors.indigoAccent : Colors.grey,
+                            size: 20,
+                          ),
+                          title: Text(
+                            ip,
+                            style: TextStyle(
+                              color: isSelected ? Colors.white : Colors.grey[300],
+                              fontFamily: 'monospace',
+                              fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+                              fontSize: 14,
+                            ),
+                          ),
+                          trailing: isRevealed
+                              ? Icon(Icons.more_horiz, size: 18, color: Colors.indigoAccent)
+                              : null,
+                          onTap: () => _selectIp(ip),
+                          onLongPress: () => _showIpActions(ip),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                        ),
                       );
-                      if (!regExp.hasMatch(value.trim()) && value.trim() != 'localhost') {
-                        return 'Enter a valid IP address';
-                      }
-                      return null;
-                    },
+                    }),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _newIpController,
+                          style: const TextStyle(color: Colors.white, fontFamily: 'monospace'),
+                          decoration: InputDecoration(
+                            hintText: '192.168.1.42',
+                            hintStyle: TextStyle(color: Colors.grey[600], fontSize: 13),
+                            prefixIcon: const Icon(Icons.add, color: Colors.grey, size: 20),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.1)),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: const BorderSide(color: Colors.indigoAccent),
+                            ),
+                            contentPadding: const EdgeInsets.symmetric(vertical: 14),
+                          ),
+                          onSubmitted: (_) => _addIp(),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      SizedBox(
+                        height: 48,
+                        child: ElevatedButton(
+                          onPressed: _addIp,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.indigoAccent,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                          ),
+                          child: const Text('Add', style: TextStyle(color: Colors.white)),
+                        ),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 20),
 
@@ -279,6 +443,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       }
                       return null;
                     },
+                    onChanged: (_) => _savePort(),
                   ),
                 ],
               ),
@@ -334,6 +499,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       }
                       return null;
                     },
+                    onChanged: (_) => _saveListenPort(),
                   ),
                 ],
               ),
@@ -423,6 +589,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       }
                       return null;
                     },
+                    onChanged: (_) => _saveDownloadPath(),
                   ),
                   const SizedBox(height: 12),
 
@@ -491,56 +658,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ],
               ),
             ),
-            const SizedBox(height: 35),
-
-            // Save Button
-            SizedBox(
-              width: double.infinity,
-              height: 55,
-              child: ElevatedButton(
-                onPressed: _saveSettings,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.transparent,
-                  shadowColor: Colors.transparent,
-                  padding: EdgeInsets.zero,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(15),
-                  ),
-                ),
-                child: Ink(
-                  decoration: BoxDecoration(
-                    gradient: const LinearGradient(
-                      colors: [Color(0xFF6366F1), Color(0xFF3B82F6)],
-                      begin: Alignment.centerLeft,
-                      end: Alignment.centerRight,
-                    ),
-                    borderRadius: BorderRadius.circular(15),
-                  ),
-                  child: Container(
-                    alignment: Alignment.center,
-                    child: const Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(Icons.save, color: Colors.white),
-                        SizedBox(width: 8),
-                        Text(
-                          'Save Settings',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 16,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 20),
           ],
         ),
-      ),
     );
   }
 }

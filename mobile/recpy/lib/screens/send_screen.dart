@@ -107,47 +107,70 @@ class _SendScreenState extends State<SendScreen> {
         title: 'recpy is sending', text: 'Sending files…');
 
     try {
-      while (true) {
-        final idx = _queue.indexWhere((q) => q.status == QueueStatus.pending);
-        if (idx == -1) break;
+      const maxConcurrent = 6;
+      bool anyFailed = false;
+      bool shownError = false;
 
-        final item = _queue[idx];
-        item.cancelRequested = false;
-        setState(() => item.status = QueueStatus.sending);
+      while (true) {
+        final pending = _queue
+            .where((q) => q.status == QueueStatus.pending)
+            .take(maxConcurrent)
+            .toList();
+        if (pending.isEmpty) break;
+
+        for (final item in pending) {
+          item.cancelRequested = false;
+          setState(() => item.status = QueueStatus.sending);
+        }
 
         final ip   = await StorageService.getReceiverIp();
         final port = await StorageService.getReceiverPort();
 
-        try {
-          final completed = await RecpyServiceChannel.sendFile(
-            ip: ip,
-            port: port,
-            uri: item.file.uri,
-            name: item.file.name,
-            size: item.file.size,
-            onProgress: (progress) {
-              if (mounted) setState(() => item.progress = progress);
-            },
-          );
-
-          if (mounted) {
-            setState(() {
-              item.status = completed ? QueueStatus.done : QueueStatus.cancelled;
-              if (completed) item.progress = 1.0;
-            });
-            if (completed) {
-              _history.insert(0, HistoryEntry(
-                type: HistoryType.fileSent,
-                label: item.file.name,
-                time: DateTime.now(),
-              ));
+        await Future.wait(pending.map((item) async {
+          try {
+            final completed = await RecpyServiceChannel.sendFile(
+              ip: ip, port: port,
+              uri: item.file.uri, name: item.file.name, size: item.file.size,
+              onProgress: (progress) {
+                if (mounted) setState(() => item.progress = progress);
+              },
+            );
+            if (mounted) {
+              setState(() {
+                item.status = completed ? QueueStatus.done : QueueStatus.cancelled;
+                if (completed) item.progress = 1.0;
+              });
+              if (completed) {
+                _history.insert(0, HistoryEntry(
+                  type: HistoryType.fileSent,
+                  label: item.file.name,
+                  time: DateTime.now(),
+                ));
+              }
+            }
+          } catch (e) {
+            anyFailed = true;
+            if (mounted) {
+              setState(() => item.status = QueueStatus.failed);
+              if (!shownError) {
+                shownError = true;
+                _showSnackbar(_friendlyError(e), Colors.redAccent);
+              }
             }
           }
-        } catch (e) {
+        }));
+
+        if (anyFailed) {
           if (mounted) {
-            setState(() => item.status = QueueStatus.failed);
-            _showSnackbar(_friendlyError(e), Colors.redAccent);
+            setState(() {
+              for (final q in _queue) {
+                if (q.status == QueueStatus.pending) {
+                  q.status = QueueStatus.failed;
+                }
+              }
+            });
           }
+          break;
         }
       }
     } finally {
@@ -275,18 +298,8 @@ class _SendScreenState extends State<SendScreen> {
       padding: const EdgeInsets.symmetric(horizontal: 20),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         const SizedBox(height: 20),
-        const Text('Transmit',
-            style: TextStyle(
-                fontSize: 28,
-                fontWeight: FontWeight.bold,
-                color: Colors.white,
-                letterSpacing: 0.5)),
-        const SizedBox(height: 5),
-        Text('Send text snippets or files directly to the receiver.',
-            style: TextStyle(color: Colors.grey[400], fontSize: 14)),
-        const SizedBox(height: 25),
 
-        // Pill tab selector — allow switching even while sending
+        // Pill tab selector
         Container(
           height: 50,
           decoration: BoxDecoration(
@@ -323,7 +336,24 @@ class _SendScreenState extends State<SendScreen> {
         ),
         const SizedBox(height: 25),
 
-        Expanded(child: _activeTab == 0 ? _buildTextPanel() : _buildFilesPanel()),
+        Expanded(
+          child: Stack(
+            children: [
+              SingleChildScrollView(
+                padding: const EdgeInsets.only(bottom: 80),
+                child: _activeTab == 0
+                    ? _buildTextPanel()
+                    : _buildFilesPanel(),
+              ),
+              if (_activeTab == 0)
+                Positioned(
+                  right: 0,
+                  bottom: 16,
+                  child: _buildTextFab(),
+                ),
+            ],
+          ),
+        ),
       ]),
     );
   }
@@ -333,33 +363,25 @@ class _SendScreenState extends State<SendScreen> {
   Widget _buildTextPanel() {
     final hasHistory = _history.any((h) => h.type == HistoryType.textSent);
     return Column(children: [
-      Expanded(
-        child: Container(
-          decoration: BoxDecoration(
-            color: const Color(0xFF1E293B).withValues(alpha: 0.6),
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
-          ),
-          padding: const EdgeInsets.all(15),
-          child: TextField(
-            controller: _textController,
-            maxLines: null,
-            enabled: !_isSendingText,
-            style: const TextStyle(color: Colors.white, fontSize: 16),
-            decoration: const InputDecoration(
-              hintText: 'Type or paste content to send...',
-              hintStyle: TextStyle(color: Colors.grey),
-              border: InputBorder.none,
-            ),
+      Container(
+        constraints: const BoxConstraints(minHeight: 120, maxHeight: 280),
+        decoration: BoxDecoration(
+          color: const Color(0xFF1E293B).withValues(alpha: 0.6),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+        ),
+        padding: const EdgeInsets.all(15),
+        child: TextField(
+          controller: _textController,
+          maxLines: null,
+          enabled: !_isSendingText,
+          style: const TextStyle(color: Colors.white, fontSize: 16),
+          decoration: const InputDecoration(
+            hintText: 'Type or paste content to send...',
+            hintStyle: TextStyle(color: Colors.grey),
+            border: InputBorder.none,
           ),
         ),
-      ),
-      const SizedBox(height: 15),
-      _buildActionButton(
-        label: _isSendingText ? 'Sending…' : 'Send Text',
-        icon: Icons.send,
-        onTap: _isSendingText ? null : _handleSendText,
-        active: !_isSendingText,
       ),
 
       // Sent text history
@@ -377,9 +399,7 @@ class _SendScreenState extends State<SendScreen> {
             child: const Text('Clear', style: TextStyle(color: Colors.redAccent, fontSize: 12)),
           ),
         ]),
-        Expanded(
-          child: _buildHistoryList(HistoryType.textSent),
-        ),
+        _buildHistoryList(HistoryType.textSent),
       ],
       const SizedBox(height: 20),
     ]);
@@ -458,38 +478,30 @@ class _SendScreenState extends State<SendScreen> {
       ],
 
       // Queue list
-      Flexible(
-        flex: 3,
-        child: _queue.isEmpty
-            ? Center(
-                child: Text('No files queued',
-                    style: TextStyle(color: Colors.grey[600])))
-            : Container(
-                decoration: BoxDecoration(
-                  color: const Color(0xFF1E293B).withValues(alpha: 0.6),
-                  borderRadius: BorderRadius.circular(16),
-                  border:
-                      Border.all(color: Colors.white.withValues(alpha: 0.08)),
-                ),
-                child: ListView.separated(
-                  padding: const EdgeInsets.all(8),
-                  itemCount: _queue.length,
-                  separatorBuilder: (context, index) => Divider(
-                      color: Colors.white.withValues(alpha: 0.05), height: 1),
-                  itemBuilder: (context, i) => _buildQueueTile(_queue[i]),
-                ),
-              ),
-      ),
-
-      const SizedBox(height: 12),
-
-      // Send button — only shown when there are pending files and queue is idle
-      if (!_queueRunning && _queue.any((q) => q.status == QueueStatus.pending))
-        _buildActionButton(
-          label: 'Start Sending',
-          icon: Icons.send,
-          onTap: _runQueue,
-          active: true,
+      if (_queue.isNotEmpty)
+        Container(
+          decoration: BoxDecoration(
+            color: const Color(0xFF1E293B).withValues(alpha: 0.6),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+          ),
+          child: ListView.separated(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            padding: const EdgeInsets.all(8),
+            itemCount: _queue.length,
+            separatorBuilder: (context, index) => Divider(
+                color: Colors.white.withValues(alpha: 0.05), height: 1),
+            itemBuilder: (context, i) => _buildQueueTile(_queue[i]),
+          ),
+        )
+      else
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 16),
+          child: Center(
+            child: Text('No files queued',
+                style: TextStyle(color: Colors.grey[600])),
+          ),
         ),
 
       // Sent files history
@@ -511,10 +523,7 @@ class _SendScreenState extends State<SendScreen> {
                 style: TextStyle(color: Colors.redAccent, fontSize: 12)),
           ),
         ]),
-        Flexible(
-          flex: 2,
-          child: _buildHistoryList(HistoryType.fileSent),
-        ),
+        _buildHistoryList(HistoryType.fileSent),
       ],
       const SizedBox(height: 20),
     ]);
@@ -634,6 +643,8 @@ class _SendScreenState extends State<SendScreen> {
         border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
       ),
       child: ListView.separated(
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
         padding: const EdgeInsets.all(8),
         itemCount: entries.length,
         separatorBuilder: (context, index) =>
@@ -661,49 +672,21 @@ class _SendScreenState extends State<SendScreen> {
     );
   }
 
-  // ── Action button ─────────────────────────────────────────────────────────
+  // ── FABs ───────────────────────────────────────────────────────────────────
 
-  Widget _buildActionButton({
-    required String label,
-    required IconData icon,
-    required VoidCallback? onTap,
-    required bool active,
-  }) {
-    return SizedBox(
-      width: double.infinity,
-      height: 52,
-      child: ElevatedButton(
-        onPressed: onTap,
-        style: ElevatedButton.styleFrom(
-          backgroundColor: Colors.transparent,
-          shadowColor: Colors.transparent,
-          padding: EdgeInsets.zero,
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        ),
-        child: Ink(
-          decoration: BoxDecoration(
-            gradient: active
-                ? const LinearGradient(
-                    colors: [Color(0xFF6366F1), Color(0xFF4F46E5)])
-                : null,
-            color: active ? null : Colors.grey[800],
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: Container(
-            alignment: Alignment.center,
-            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-              Icon(icon, color: Colors.white, size: 18),
-              const SizedBox(width: 8),
-              Text(label,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 15,
-                      fontWeight: FontWeight.bold)),
-            ]),
-          ),
-        ),
-      ),
+  Widget _buildTextFab() {
+    final canSend = _textController.text.trim().isNotEmpty && !_isSendingText;
+    return FloatingActionButton.extended(
+      onPressed: canSend ? _handleSendText : null,
+      backgroundColor: canSend ? null : Colors.grey[800],
+      foregroundColor: Colors.white,
+      icon: _isSendingText
+          ? const SizedBox(
+              width: 18, height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white70))
+          : const Icon(Icons.send, size: 18),
+      label: Text(_isSendingText ? 'Sending…' : 'Send Text'),
     );
   }
+
 }

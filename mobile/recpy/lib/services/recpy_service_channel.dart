@@ -113,4 +113,10 @@ class RecpyServiceChannel {
   static Future<void> cancelSend() async {
     await _method.invokeMethod('cancelSend');
   }
+
+  // ── Open received file ───────────────────────────────────────────────────
+
+  static Future<void> openFile(String path) async {
+    await _method.invokeMethod('openFile', {'path': path});
+  }
 }

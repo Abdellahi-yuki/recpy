@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:recpy/services/recpy_service_channel.dart';
 
 class ReceivedItem {
   final String id;
@@ -43,6 +44,23 @@ class ReceiveScreen extends StatelessWidget {
     required this.onClearHistory,
   });
 
+  Future<void> _openFile(BuildContext context, String path) async {
+    if (path.isEmpty) return;
+    try {
+      await RecpyServiceChannel.openFile(path);
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Cannot open file: $e'),
+          backgroundColor: Colors.redAccent,
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        ),
+      );
+    }
+  }
+
   void _copyToClipboard(BuildContext context, String text, String message) {
     Clipboard.setData(ClipboardData(text: text));
     ScaffoldMessenger.of(context).showSnackBar(
@@ -75,21 +93,6 @@ class ReceiveScreen extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const SizedBox(height: 20),
-          const Text(
-            'Receive',
-            style: TextStyle(
-              fontSize: 28,
-              fontWeight: FontWeight.bold,
-              color: Colors.white,
-              letterSpacing: 0.5,
-            ),
-          ),
-          const SizedBox(height: 5),
-          Text(
-            'Listen for incoming texts and files from your PC CLI.',
-            style: TextStyle(color: Colors.grey[400], fontSize: 14),
-          ),
           const SizedBox(height: 20),
 
           // Server Control Card
@@ -419,6 +422,16 @@ class ReceiveScreen extends StatelessWidget {
                                     style: TextStyle(color: Colors.grey[500], fontSize: 11),
                                   ),
                                   const Spacer(),
+                                  TextButton.icon(
+                                    onPressed: () => _openFile(context, item.savedPath ?? ""),
+                                    icon: const Icon(Icons.open_in_new, size: 14, color: Colors.blueAccent),
+                                    label: const Text('Open', style: TextStyle(fontSize: 12, color: Colors.blueAccent)),
+                                    style: TextButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                                      minimumSize: Size.zero,
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                  ),
                                   TextButton.icon(
                                     onPressed: () => _copyToClipboard(
                                       context,

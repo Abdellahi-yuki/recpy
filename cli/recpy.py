@@ -174,6 +174,16 @@ def listen_text(port):
         except KeyboardInterrupt:
             print("\nServer stopped.")
 
+def _resolve_path(output_dir, filename):
+    safe = filename
+    counter = 1
+    base, ext = os.path.splitext(filename)
+    while os.path.exists(os.path.join(output_dir, safe)):
+        safe = f"{base}_{counter}{ext}"
+        counter += 1
+    return os.path.join(output_dir, safe)
+
+
 def listen_files(port):
     print(f"Starting server... Listening for FILES on port {port}...")
     print("Use Ctrl+C to stop.")
@@ -181,7 +191,10 @@ def listen_files(port):
     output_dir = '.'
     if not os.path.exists(output_dir):
         os.makedirs(output_dir)
-        
+    
+    # Track multi-part transfers: {original_name: {"path": str, "total_parts": int, "parts": set[int], "size": int}}
+    multipart = {}
+    
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(('0.0.0.0', port))
@@ -191,7 +204,6 @@ def listen_files(port):
             while True:
                 conn, addr = s.accept()
                 with conn:
-                    # Read magic + cmd (6 bytes)
                     header = recv_all(conn, 6)
                     if not header:
                         continue
@@ -200,70 +212,103 @@ def listen_files(port):
                     cmd_type = header[5]
                     
                     if magic != b'RECPY':
-                        print(f"[{addr[0]}] Rejected connection: magic header mismatch.")
+                        print(f"[{addr[0]}] Rejected: magic header mismatch.")
                         continue
                     
-                    if cmd_type != 2:
-                        print(f"[{addr[0]}] Rejected: expected file command (2), got {cmd_type}.")
-                        continue
-                    
-                    # Read file count (4 bytes)
-                    count_bytes = recv_all(conn, 4)
-                    if not count_bytes:
-                        continue
-                    file_count = struct.unpack('>I', count_bytes)[0]
-                    print(f"\nReceiving {file_count} file(s) from {addr[0]}...")
-                    
-                    for i in range(file_count):
-                        # Read name length (4 bytes)
-                        name_len_bytes = recv_all(conn, 4)
-                        if not name_len_bytes:
-                            print("Error reading filename length.")
-                            break
-                        name_len = struct.unpack('>I', name_len_bytes)[0]
+                    if cmd_type == 2:
+                        # ── Standard multi-file batch ──────────────────────
+                        count_bytes = recv_all(conn, 4)
+                        if not count_bytes:
+                            continue
+                        file_count = struct.unpack('>I', count_bytes)[0]
+                        print(f"\nReceiving {file_count} file(s) from {addr[0]}...")
                         
-                        # Read name
-                        name_bytes = recv_all(conn, name_len)
-                        if not name_bytes:
-                            print("Error reading filename.")
-                            break
-                        filename = name_bytes.decode('utf-8', errors='replace')
-                        
-                        # Read file content length (8 bytes)
-                        file_len_bytes = recv_all(conn, 8)
-                        if not file_len_bytes:
-                            print("Error reading file content length.")
-                            break
-                        file_size = struct.unpack('>Q', file_len_bytes)[0]
-                        
-                        # Resolve filename collisions
-                        safe_filename = filename
-                        counter = 1
-                        while os.path.exists(os.path.join(output_dir, safe_filename)):
-                            base, ext = os.path.splitext(filename)
-                            safe_filename = f"{base}_{counter}{ext}"
-                            counter += 1
+                        for _ in range(file_count):
+                            nlen_b = recv_all(conn, 4)
+                            if not nlen_b: break
+                            nlen = struct.unpack('>I', nlen_b)[0]
+                            name_b = recv_all(conn, nlen)
+                            if not name_b: break
+                            filename = name_b.decode('utf-8', errors='replace')
                             
-                        filepath = os.path.join(output_dir, safe_filename)
+                            flen_b = recv_all(conn, 8)
+                            if not flen_b: break
+                            file_size = struct.unpack('>Q', flen_b)[0]
+                            
+                            filepath = _resolve_path(output_dir, filename)
+                            received = 0
+                            with open(filepath, 'wb') as f:
+                                while received < file_size:
+                                    chunk = conn.recv(min(file_size - received, 65536))
+                                    if not chunk: break
+                                    f.write(chunk)
+                                    received += len(chunk)
+                                    print_progress(os.path.basename(filepath), received, file_size)
+                            if received < file_size:
+                                print(f"\nWarning: Incomplete {os.path.basename(filepath)}.")
+                            else:
+                                print(f"Saved: {filepath}")
+                    
+                    elif cmd_type == 3:
+                        # ── Chunked file part ──────────────────────────────
+                        nlen_b = recv_all(conn, 4)
+                        if not nlen_b: continue
+                        nlen = struct.unpack('>I', nlen_b)[0]
+                        name_b = recv_all(conn, nlen)
+                        if not name_b: continue
+                        filename = name_b.decode('utf-8', errors='replace')
                         
-                        # Receive content and write to file
-                        bytes_received = 0
-                        with open(filepath, 'wb') as f:
-                            while bytes_received < file_size:
-                                chunk = conn.recv(min(file_size - bytes_received, 65536))
-                                if not chunk:
-                                    break
+                        meta = recv_all(conn, 8 + 4 + 4 + 8 + 8)  # total_size, total_parts, part_index, offset, chunk_size
+                        if not meta: continue
+                        total_size, total_parts, part_idx, offset, chunk_size = struct.unpack('>QIIQQ', meta)
+                        
+                        if filename not in multipart:
+                            actual = _resolve_path(output_dir, filename)
+                            # Pre-allocate file
+                            with open(actual, 'wb') as f:
+                                f.truncate(total_size)
+                            multipart[filename] = {
+                                "path": actual,
+                                "total_parts": total_parts,
+                                "parts": set(),
+                                "size": total_size,
+                            }
+                        
+                        info = multipart[filename]
+                        info["parts"].add(part_idx)
+                        
+                        with open(info["path"], 'r+b') as f:
+                            f.seek(offset)
+                            received = 0
+                            while received < chunk_size:
+                                chunk = conn.recv(min(chunk_size - received, 65536))
+                                if not chunk: break
                                 f.write(chunk)
-                                bytes_received += len(chunk)
-                                print_progress(safe_filename, bytes_received, file_size)
-                                
-                        if bytes_received < file_size:
-                            print(f"\nWarning: File transfer incomplete for {safe_filename}.")
+                                received += len(chunk)
+                                total_done = len(info["parts"]) - 1  # parts fully done before this
+                                total_done = total_done * (info["size"] // info["total_parts"]) + received
+                                print_progress(os.path.basename(info["path"]),
+                                               min(total_done, info["size"]), info["size"])
+                        
+                        name_display = os.path.basename(info["path"])
+                        if len(info["parts"]) == total_parts:
+                            print(f"Saved: {info['path']}")
+                            del multipart[filename]
                         else:
-                            print(f"Saved: {filepath}")
-                            
+                            done_str = f"{len(info['parts'])}/{total_parts}"
+                            sys.stdout.write(f"\r  Part {part_idx + 1}/{total_parts} done ({done_str})\n")
+                            sys.stdout.flush()
+                    
+                    else:
+                        print(f"[{addr[0]}] Rejected: unknown command {cmd_type}.")
+                        
         except KeyboardInterrupt:
             print("\nServer stopped.")
+            # Clean up incomplete multipart files
+            for info in multipart.values():
+                p = info["path"]
+                if os.path.exists(p):
+                    os.remove(p)
 
 def main():
     args = sys.argv[1:]
